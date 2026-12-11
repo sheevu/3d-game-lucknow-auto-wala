@@ -19,13 +19,13 @@ An interactive 3D comic-arcade auto-rickshaw driving and combat game set across 
 - **Lucknow Garage Showroom**:
   - **5 Autos**: *Lucknow King CNG*, *Kaali-Peeli Turbo*, *Nawabi Royal Chariot*, *Cyber Ganj Neon*, *Chaudhary Heavy*
   - **4 Drivers**: *Raju Bhaiya*, *Nawab Sahab*, *Rani Speedster*, *Chotu Turbo* (each with stat bonuses & 3D character styling)
-  - **5 Rear Bumper Slogans**: *HORN OK PLEASE*, *BHAUKAAL EXPRESS*, *NAWABI SWAG*, *BUA KI LADLI*, *DHEERE CHALO*
+  - **Rear Bumper Slogans**: 5 desi presets plus custom bumper text input
 - **Graphics & Scenic Studio**:
   - 3 Render Pipelines: **Comic HD** (toon + ink outlines), **Cinematic** (PBR clearcoat + bump/roughness), **Cyber**
   - 3 Lighting Presets: **Golden**, **Neon Night**, **Morning**
-  - Selective UnrealBloom post-processing, DPR scaling (`1.0x`, `1.5x HD`, `2.0x Ultra`), 4 Camera Modes (`scenic`, `chase`, `low`, `cockpit`), and instant zone teleport
+  - Selective UnrealBloom post-processing, DPR scaling (`1.0x`, `1.5x HD`, `2.0x Ultra`), 5 Camera Modes (`scenic`, `chase`, `low`, `cockpit`, `orbit` 360° free orbit + scroll zoom), and instant zone teleport
 - **Gameplay & Procedural Audio**:
-  - **Race** & **Yatra** modes, AI rival autos with Road-Rash-style left/right combat KOs, near-miss combos, stunt ramps, metro barricades, puddles, kulhad chai & star pickups, and synthesized WebAudio engine/horn/SFX.
+  - **Race** & **Yatra** modes (with toggleable Cruise Assist in Yatra mode), sculpted AI rival autos with Road-Rash-style left/right combat KOs, local Lucknow traffic (e-rickshaws, cycle-rickshaws, scooters), airtime & overtake bonuses, near-miss combos, stunt ramps, metro barricades, puddles, kulhad chai & star pickups, and synthesized WebAudio engine/nitro-whoosh/horn/SFX.
 
 ## Controls
 

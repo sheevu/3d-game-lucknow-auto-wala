@@ -6,6 +6,7 @@
   "description": "Auto Wala: Comic Yatra — Lucknow Edition 3D (v4.0 React + Three.js & Standalone HTML)",
   "scripts": {
     "dev": "vite",
+    "typecheck": "tsc --noEmit",
     "build": "vite build",
     "preview": "vite preview"
   },

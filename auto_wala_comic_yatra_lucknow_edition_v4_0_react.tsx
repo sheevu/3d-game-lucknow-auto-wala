@@ -1,5 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import {
   Pause,
   Play,
@@ -19,7 +23,8 @@ import {
   Camera,
   Eye,
   Swords,
-  ArrowUp
+  ArrowUp,
+  Navigation
 } from 'lucide-react';
 
 // ============================================================================
@@ -245,6 +250,7 @@ class SoundEngine {
   ctx: AudioContext | null = null;
   initialized = false;
   muted = false;
+  paused = false;
   engineOsc1: OscillatorNode | null = null;
   engineOsc2: OscillatorNode | null = null;
   engineGain: GainNode | null = null;
@@ -254,6 +260,7 @@ class SoundEngine {
     this.ctx = null;
     this.initialized = false;
     this.muted = false;
+    this.paused = false;
     this.engineOsc1 = null;
     this.engineOsc2 = null;
     this.engineGain = null;
@@ -262,7 +269,7 @@ class SoundEngine {
 
   init() {
     if (this.initialized) {
-      if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+      if (this.ctx && this.ctx.state === 'suspended' && !this.paused) this.ctx.resume();
       return;
     }
     try {
@@ -297,15 +304,26 @@ class SoundEngine {
     }
   }
 
-  setMuted(val) {
+  setMuted(val: boolean) {
     this.muted = val;
     if (val) this.updateEngine(0, false, true);
   }
 
-  updateEngine(speed, boosting, forceSilent = false) {
+  setPaused(val: boolean) {
+    this.paused = val;
+    if (!this.initialized || !this.ctx) return;
+    if (val) {
+      this.updateEngine(0, false, true);
+      if (this.ctx.state === 'running') this.ctx.suspend().catch(() => {});
+    } else if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+  }
+
+  updateEngine(speed: number, boosting: boolean, forceSilent = false) {
     if (!this.initialized || !this.ctx || !this.engineOsc1) return;
     const now = this.ctx.currentTime;
-    const silent = this.muted || forceSilent;
+    const silent = this.muted || this.paused || forceSilent;
     const gain = silent ? 0 : boosting ? 0.048 : 0.022;
     const baseFreq = 46 + speed * 1.15 + (boosting ? 36 : 0);
     this.engineOsc1.frequency.setTargetAtTime(baseFreq, now, 0.05);
@@ -314,9 +332,9 @@ class SoundEngine {
     this.engineGain.gain.setTargetAtTime(gain, now, 0.05);
   }
 
-  playTone(type, f1, f2, dur, vol = 0.12, delay = 0) {
+  playTone(type: OscillatorType, f1: number, f2: number, dur: number, vol = 0.12, delay = 0) {
     this.init();
-    if (this.muted || !this.ctx) return;
+    if (this.muted || this.paused || !this.ctx) return;
     const now = this.ctx.currentTime + delay;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
@@ -330,6 +348,33 @@ class SoundEngine {
     gain.connect(this.ctx.destination);
     osc.start(now);
     osc.stop(now + dur + 0.02);
+  }
+
+  playNitroWhoosh() {
+    this.init();
+    if (this.muted || this.paused || !this.ctx) return;
+    const dur = 0.34;
+    const sampleCount = Math.floor(this.ctx.sampleRate * dur);
+    const buffer = this.ctx.createBuffer(1, sampleCount, this.ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < sampleCount; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / sampleCount);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    const now = this.ctx.currentTime;
+    filter.frequency.setValueAtTime(320, now);
+    filter.frequency.exponentialRampToValueAtTime(1600, now + dur);
+    filter.Q.value = 1.6;
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.14, now + 0.04);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.ctx.destination);
+    src.start(now);
+    this.playTone('sawtooth', 160, 520, 0.28, 0.08);
   }
 
   playHorn() {
@@ -654,6 +699,7 @@ function Scene3D({
   paused,
   garageOpen,
   mode,
+  cruiseAssist,
   renderStyle,
   timeOfDay,
   dprSetting,
@@ -667,11 +713,12 @@ function Scene3D({
   onZoneChange,
   onCallout
 }) {
-  const canvasRef = useRef(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const propsRef = useRef({
     paused,
     garageOpen,
     mode,
+    cruiseAssist,
     renderStyle,
     timeOfDay,
     dprSetting,
@@ -688,6 +735,7 @@ function Scene3D({
       paused,
       garageOpen,
       mode,
+      cruiseAssist,
       renderStyle,
       timeOfDay,
       dprSetting,
@@ -697,7 +745,7 @@ function Scene3D({
       driverId,
       slogan
     };
-  }, [paused, garageOpen, mode, renderStyle, timeOfDay, dprSetting, bloomEnabled, cameraMode, autoId, driverId, slogan]);
+  }, [paused, garageOpen, mode, cruiseAssist, renderStyle, timeOfDay, dprSetting, bloomEnabled, cameraMode, autoId, driverId, slogan]);
 
   useEffect(() => {
     callbacksRef.current = { onTelemetry, onZoneChange, onCallout };
@@ -741,28 +789,21 @@ function Scene3D({
     scene.environment = envRT.texture;
     pmremGenerator.dispose();
 
-    // 3. Optional Selective Bloom Post-Processing
-    let composer = null;
-    let bloomPass = null;
-    let disposed = false;
-    (async () => {
-      try {
-        const [{ EffectComposer }, { RenderPass }, { UnrealBloomPass }, { OutputPass }] = await Promise.all([
-          import('three/examples/jsm/postprocessing/EffectComposer.js'),
-          import('three/examples/jsm/postprocessing/RenderPass.js'),
-          import('three/examples/jsm/postprocessing/UnrealBloomPass.js'),
-          import('three/examples/jsm/postprocessing/OutputPass.js')
-        ]);
-        if (disposed) return;
-        composer = new EffectComposer(renderer);
-        composer.addPass(new RenderPass(scene, camera));
-        bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.34, 0.55, 0.82);
-        composer.addPass(bloomPass);
-        composer.addPass(new OutputPass());
-      } catch {
-        // Fallback to standard renderer
-      }
-    })();
+    // 3. Synchronous Selective Bloom Post-Processing
+    let composer: EffectComposer | null = null;
+    let bloomPass: UnrealBloomPass | null = null;
+    try {
+      composer = new EffectComposer(renderer);
+      composer.setPixelRatio(propsRef.current.dprSetting);
+      composer.setSize(window.innerWidth, window.innerHeight);
+      composer.addPass(new RenderPass(scene, camera));
+      bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.34, 0.55, 0.82);
+      composer.addPass(bloomPass);
+      composer.addPass(new OutputPass());
+    } catch {
+      composer = null;
+      bloomPass = null;
+    }
 
     // 4. Multi-Style Material Factory
     const gradData = new Uint8Array([72, 72, 72, 255, 162, 162, 162, 255, 255, 255, 255, 255]);
@@ -956,7 +997,7 @@ function Scene3D({
     const hemiLight = new THREE.HemisphereLight(0xffc994, 0x4a356e, 1.15);
     scene.add(hemiLight);
 
-    // 7. DYNAMIC CURVED & UNDULATING ROAD RIBBON MESH + PAVED FOOTPATHS
+    // 7. DYNAMIC CURVED & UNDULATING ROAD RIBBON + FOOTPATHS & VERGE TERRAIN
     const ROAD_SEGS = 80;
     const ROAD_MIN_DS = -45;
     const ROAD_MAX_DS = 380;
@@ -973,12 +1014,32 @@ function Scene3D({
     });
     scene.add(roadMesh);
 
-    const baseGround = makeMesh(new THREE.PlaneGeometry(1100, 1100), { color: 0x6f5e48, roughness: 0.96, receiveShadow: true });
+    const footGeoL = new THREE.PlaneGeometry(5.6, ROAD_MAX_DS - ROAD_MIN_DS, 1, ROAD_SEGS);
+    const footGeoR = new THREE.PlaneGeometry(5.6, ROAD_MAX_DS - ROAD_MIN_DS, 1, ROAD_SEGS);
+    const footPosL = footGeoL.attributes.position;
+    const footPosR = footGeoR.attributes.position;
+    const footUvL = footGeoL.attributes.uv;
+    const footUvR = footGeoR.attributes.uv;
+    [
+      makeMesh(footGeoL, { color: 0xd8c3a5, bumpMap: sandstoneMaps.bumpMap, roughness: 0.9, receiveShadow: true }),
+      makeMesh(footGeoR, { color: 0xd8c3a5, bumpMap: sandstoneMaps.bumpMap, roughness: 0.9, receiveShadow: true })
+    ].forEach((m) => scene.add(m));
+
+    const vergeGeoL = new THREE.PlaneGeometry(90, ROAD_MAX_DS - ROAD_MIN_DS, 1, ROAD_SEGS);
+    const vergeGeoR = new THREE.PlaneGeometry(90, ROAD_MAX_DS - ROAD_MIN_DS, 1, ROAD_SEGS);
+    const vergePosL = vergeGeoL.attributes.position;
+    const vergePosR = vergeGeoR.attributes.position;
+    [
+      makeMesh(vergeGeoL, { color: 0x6f5e48, roughness: 0.96, receiveShadow: true }),
+      makeMesh(vergeGeoR, { color: 0x6f5e48, roughness: 0.96, receiveShadow: true })
+    ].forEach((m) => scene.add(m));
+
+    const baseGround = makeMesh(new THREE.PlaneGeometry(1400, 1400), { color: 0x5c4c38, roughness: 0.98, receiveShadow: true });
     baseGround.rotation.x = -Math.PI / 2;
-    baseGround.position.set(0, -4.8, -160);
+    baseGround.position.set(0, -24, -160);
     scene.add(baseGround);
 
-    function updateCurvedRoadRibbon(worldDist) {
+    function updateCurvedRoadRibbon(worldDist: number) {
       const baseX = getRoadX(worldDist);
       const baseY = getRoadY(worldDist);
       for (let r = 0; r <= ROAD_SEGS; r++) {
@@ -994,44 +1055,77 @@ function Scene3D({
           roadPosAttr.setXYZ(idx, cx + lat, cy, cz);
           roadUvAttr.setXY(idx, c * 0.5, (s * 0.022) % 1000);
         }
+        const i0 = r * 2;
+        const i1 = r * 2 + 1;
+        const uvY = (s * 0.04) % 1000;
+        footPosL.setXYZ(i0, cx - (ROAD_HALF_W + 5.6), cy + 0.14, cz);
+        footPosL.setXYZ(i1, cx - ROAD_HALF_W, cy + 0.14, cz);
+        footUvL.setXY(i0, 0, uvY);
+        footUvL.setXY(i1, 1, uvY);
+
+        footPosR.setXYZ(i0, cx + ROAD_HALF_W, cy + 0.14, cz);
+        footPosR.setXYZ(i1, cx + (ROAD_HALF_W + 5.6), cy + 0.14, cz);
+        footUvR.setXY(i0, 0, uvY);
+        footUvR.setXY(i1, 1, uvY);
+
+        vergePosL.setXYZ(i0, cx - 106, cy - 0.65, cz);
+        vergePosL.setXYZ(i1, cx - (ROAD_HALF_W + 5.5), cy - 0.05, cz);
+        vergePosR.setXYZ(i0, cx + (ROAD_HALF_W + 5.5), cy - 0.05, cz);
+        vergePosR.setXYZ(i1, cx + 106, cy - 0.65, cz);
       }
       roadPosAttr.needsUpdate = true;
       roadUvAttr.needsUpdate = true;
       roadGeo.computeVertexNormals();
+      footPosL.needsUpdate = true;
+      footPosR.needsUpdate = true;
+      footUvL.needsUpdate = true;
+      footUvR.needsUpdate = true;
+      footGeoL.computeVertexNormals();
+      footGeoR.computeVertexNormals();
+      vergePosL.needsUpdate = true;
+      vergePosR.needsUpdate = true;
+      vergeGeoL.computeVertexNormals();
+      vergeGeoR.computeVertexNormals();
     }
 
     // 8. CUSTOM GLSL SHIMMERING GOMTI RIVER WATER
-    const waterUniforms = { uTime: { value: 0 } };
+    const waterUniforms = {
+      uTime: { value: 0 },
+      uDeepColor: { value: new THREE.Color(0x0a5c94) },
+      uBrightColor: { value: new THREE.Color(0x24add9) },
+      uShimmerColor: { value: new THREE.Color(0xffedb8) }
+    };
     const gomtiWaterMat = new THREE.ShaderMaterial({
       uniforms: waterUniforms,
       vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
       fragmentShader: `
         uniform float uTime;
+        uniform vec3 uDeepColor, uBrightColor, uShimmerColor;
         varying vec2 vUv;
         void main() {
           float w1 = sin(vUv.x * 26.0 + uTime * 2.2) * cos(vUv.y * 42.0 - uTime * 1.6);
           float w2 = sin(vUv.y * 65.0 + uTime * 3.1 + vUv.x * 12.0);
           float shimmer = smoothstep(0.55, 0.95, w1 * 0.5 + w2 * 0.5);
-          vec3 deep = vec3(0.04, 0.36, 0.58);
-          vec3 bright = vec3(0.14, 0.68, 0.85);
-          vec3 col = mix(deep, bright, 0.4 + 0.3 * w1) + vec3(1.0, 0.93, 0.72) * shimmer * 0.55;
+          vec3 col = mix(uDeepColor, uBrightColor, 0.4 + 0.3 * w1) + uShimmerColor * shimmer * 0.58;
           gl_FragColor = vec4(col, 1.0);
         }
       `
     });
 
     // 9. TRACK-ALIGNED PROPS & 6 RICH LUCKNOW LANDMARK SET-PIECES
-    const trackItems = [];
-    const animatedClocks = [];
-    const swayingGarlands = [];
-    const steamPuffs = [];
-    let rumiBoostRing = null;
-    let metroTrainGroup = null;
+    const trackItems: Array<{ group: THREE.Object3D; s: number; lat: number; yOff: number; alignYaw: boolean }> = [];
+    const animatedClocks: THREE.Object3D[] = [];
+    const swayingGarlands: Array<{ group: THREE.Object3D; phase: number }> = [];
+    const steamPuffs: Array<{ mesh: THREE.Mesh; baseY: number; phase: number }> = [];
+    let rumiBoostRing: THREE.Group | null = null;
+    let rumiTrackItem: { group: THREE.Object3D; s: number; lat: number; yOff: number; alignYaw: boolean } | null = null;
+    let metroTrainGroup: THREE.Group | null = null;
 
-    function addTrackItem(group, s, lat = 0, yOff = 0, alignYaw = true) {
+    function addTrackItem(group: THREE.Object3D, s: number, lat = 0, yOff = 0, alignYaw = true) {
       scene.add(group);
-      trackItems.push({ group, s, lat, yOff, alignYaw });
-      return group;
+      const item = { group, s, lat, yOff, alignYaw };
+      trackItems.push(item);
+      return item;
     }
 
     function buildTree() {
@@ -1105,24 +1199,36 @@ function Scene3D({
       rumiBoostRing.add(makeMesh(new THREE.TorusGeometry(4.4, 0.3, 10, 24), { color: 0xffea00, emissive: 0xff9900, emissiveIntensity: 1.1, nightEmissive: 2.0 }));
       rumiBoostRing.add(makeMesh(new THREE.TorusGeometry(3.5, 0.14, 8, 20), { color: 0x00f5d4, emissive: 0x00f5d4, emissiveIntensity: 1.2, nightEmissive: 2.0 }));
       rumi.add(rumiBoostRing);
-      addTrackItem(rumi, 150, 0, 0, true);
+      rumiTrackItem = addTrackItem(rumi, 150, 0, 0, true);
 
-      // Ghanta Ghar Clock Tower (Close to roadside so side-view looks awesome!)
+      // Ghanta Ghar Clock Tower (4-sided dials with hour + minute hands)
       const tower = new THREE.Group();
       const shaft = makeMesh(new THREE.BoxGeometry(11.5, 42, 11.5), { map: redBrickMaps.map, bumpMap: redBrickMaps.bumpMap, outline: true, castShadow: true });
       shaft.position.y = 21;
       tower.add(shaft);
-      const dial = makeMesh(new THREE.CylinderGeometry(4.2, 4.2, 0.4, 20), { map: clockTex, emissive: 0xffd275, emissiveIntensity: 0.45, nightEmissive: 1.6 });
-      dial.rotation.x = Math.PI / 2;
-      dial.position.set(0, 34, 5.9);
-      tower.add(dial);
-      const mHand = new THREE.Group();
-      mHand.position.set(0, 34, 6.2);
-      const mBar = makeMesh(new THREE.BoxGeometry(0.22, 2.9, 0.1), { color: 0xb5171e });
-      mBar.position.y = 1.2;
-      mHand.add(mBar);
-      tower.add(mHand);
-      animatedClocks.push(mHand);
+      [0, Math.PI / 2, Math.PI, -Math.PI / 2].forEach((rotY) => {
+        const dialHolder = new THREE.Group();
+        dialHolder.rotation.y = rotY;
+        const dial = makeMesh(new THREE.CylinderGeometry(4.2, 4.2, 0.4, 20), { map: clockTex, emissive: 0xffd275, emissiveIntensity: 0.45, nightEmissive: 1.6 });
+        dial.rotation.x = Math.PI / 2;
+        dial.position.set(0, 34, 5.9);
+        dialHolder.add(dial);
+        const mHand = new THREE.Group();
+        mHand.position.set(0, 34, 6.2);
+        const mBar = makeMesh(new THREE.BoxGeometry(0.22, 2.9, 0.1), { color: 0xb5171e });
+        mBar.position.y = 1.2;
+        mHand.add(mBar);
+        dialHolder.add(mHand);
+        animatedClocks.push(mHand);
+        const hHand = new THREE.Group();
+        hHand.position.set(0, 34, 6.18);
+        hHand.rotation.z = -0.9;
+        const hBar = makeMesh(new THREE.BoxGeometry(0.28, 1.9, 0.1), { color: 0x11131a });
+        hBar.position.y = 0.8;
+        hHand.add(hBar);
+        dialHolder.add(hHand);
+        tower.add(dialHolder);
+      });
       const spire = makeMesh(new THREE.ConeGeometry(5.0, 14, 8), { color: 0x2b6e63, outline: true });
       spire.position.y = 49;
       tower.add(spire);
@@ -1146,7 +1252,7 @@ function Scene3D({
       addTrackItem(imam, 360, -26, 0, true);
     }
 
-    // ZONE 2 (CHOWK) & ZONE 3 (HAZRATGANJ): Arcades, Shop Signs, Marigold Torans, Chai Thelas
+    // ZONE 2 (CHOWK) & ZONE 3 (HAZRATGANJ): Colonial Arches, Shop Signs, Marigold Torans, Chai & Chaat Carts
     for (let zIdx = 1; zIdx <= 2; zIdx++) {
       const baseS = zIdx * ZONE_LEN;
       const facade = zIdx === 1 ? chowkTex : hazratTex;
@@ -1157,6 +1263,14 @@ function Scene3D({
           const b = makeMesh(new THREE.BoxGeometry(12.5, 15.5, 62), { map: facade, emissive: 0x3b1d14, emissiveIntensity: 0.05, nightEmissive: 0.45, outline: true, castShadow: true });
           b.position.set(side * 20.5, 7.75, 0);
           bGroup.add(b);
+          if (zIdx === 2) {
+            // Hazratganj Pink-and-Cream Colonial Colonnade Pillars
+            for (let pz = -24; pz <= 24; pz += 12) {
+              const col = makeMesh(new THREE.CylinderGeometry(0.45, 0.55, 7.6, 8), { color: 0xfff5e4, outline: true });
+              col.position.set(side * 13.4, 3.8, pz);
+              bGroup.add(col);
+            }
+          }
           const sign = makeMesh(new THREE.BoxGeometry(0.45, 3.4, 17), { map: shopSigns[sCounter % shopSigns.length], emissive: 0xffffff, emissiveIntensity: 0.28, nightEmissive: 1.25, outline: true });
           sign.position.set(side * 13.8, 8.6, 0);
           bGroup.add(sign);
@@ -1175,25 +1289,30 @@ function Scene3D({
         addTrackItem(bGroup, baseS + off, 0, 0, true);
       }
 
-      // Steaming Chai Thela
-      const thela = new THREE.Group();
-      const tb = makeMesh(new THREE.BoxGeometry(2.8, 1.35, 1.6), { color: 0x1e88e5, outline: true, castShadow: true });
-      tb.position.y = 1.35;
-      thela.add(tb);
-      const tr = makeMesh(new THREE.BoxGeometry(3.2, 0.22, 2.0), { color: 0xe63946, outline: true });
-      tr.position.y = 3.8;
-      thela.add(tr);
-      for (let i = 0; i < 3; i++) {
-        const sp = makeMesh(new THREE.SphereGeometry(0.24, 6, 6), { color: 0xffffff, transparent: true, opacity: 0.72 });
-        sp.position.set(0.3, 2.5 + i * 0.6, 0);
-        thela.add(sp);
-        steamPuffs.push({ mesh: sp, baseY: 2.5, phase: i * 0.33 });
-      }
-      thela.rotation.y = Math.PI / 2;
-      addTrackItem(thela, baseS + 250, -12.6, 0, true);
+      // Steaming Chai & Chaat Vendor Carts
+      [
+        { off: 195, lat: -12.6, bodyCol: 0x1e88e5, roofCol: 0xe63946 },
+        { off: 410, lat: 12.6, bodyCol: 0xd97706, roofCol: 0x10b981 }
+      ].forEach((cartCfg, ci) => {
+        const thela = new THREE.Group();
+        const tb = makeMesh(new THREE.BoxGeometry(2.8, 1.35, 1.6), { color: cartCfg.bodyCol, outline: true, castShadow: true });
+        tb.position.y = 1.35;
+        thela.add(tb);
+        const tr = makeMesh(new THREE.BoxGeometry(3.2, 0.22, 2.0), { color: cartCfg.roofCol, outline: true });
+        tr.position.y = 3.8;
+        thela.add(tr);
+        for (let i = 0; i < 3; i++) {
+          const sp = makeMesh(new THREE.SphereGeometry(0.24, 6, 6), { color: 0xffffff, transparent: true, opacity: 0.72 });
+          sp.position.set(0.3, 2.5 + i * 0.6, 0);
+          thela.add(sp);
+          steamPuffs.push({ mesh: sp, baseY: 2.5, phase: i * 0.33 + ci * 0.4 });
+        }
+        thela.rotation.y = cartCfg.lat < 0 ? Math.PI / 2 : -Math.PI / 2;
+        addTrackItem(thela, baseS + cartCfg.off, cartCfg.lat, 0, true);
+      });
     }
 
-    // ZONE 4: INDIRA NAGAR (Elevated Lucknow Metro Viaduct + Gliding Silver-Red Metro Train!)
+    // ZONE 4: INDIRA NAGAR (Elevated Lucknow Metro Viaduct + Gliding Silver-Red Metro Train + Blocks)
     {
       const baseS = 3 * ZONE_LEN;
       for (let off = 80; off <= 520; off += 85) {
@@ -1204,8 +1323,28 @@ function Scene3D({
         const vg = new THREE.Group();
         vg.add(pil, deck);
         addTrackItem(vg, baseS + off, -15.8, 0, true);
-        addTrackItem(buildTree(), baseS + off, 14.8, 0, false);
+
+        const block = makeMesh(new THREE.BoxGeometry(14, 16 + (off % 3) * 5, 28), {
+          color: off % 2 === 0 ? 0xf1e6d2 : 0xdbeafe,
+          emissive: 0x1e293b,
+          emissiveIntensity: 0.08,
+          nightEmissive: 0.55,
+          outline: true,
+          castShadow: true
+        });
+        block.position.y = (16 + (off % 3) * 5) * 0.5;
+        addTrackItem(block, baseS + off, 24, 0, true);
       }
+      const metroStationSign = makeMesh(new THREE.BoxGeometry(10.5, 3.2, 0.4), {
+        map: TextureFactory.createSignBoard('LUCKNOW METRO', '★ INDIRA NAGAR • MUNSHI PULIA ★', '#991b1b', '#dc2626', aniso),
+        emissive: 0xffffff,
+        emissiveIntensity: 0.25,
+        nightEmissive: 1.1,
+        outline: true
+      });
+      metroStationSign.position.set(0, 15.6, 0);
+      addTrackItem(metroStationSign, baseS + 300, -15.8, 0, true);
+
       metroTrainGroup = new THREE.Group();
       const trainBody = makeMesh(new THREE.BoxGeometry(4.4, 3.8, 56), { color: 0xe2e8f0, metalness: 0.75, roughness: 0.2, outline: true });
       trainBody.position.y = 16.8;
@@ -1219,14 +1358,20 @@ function Scene3D({
       addTrackItem(metroTrainGroup, baseS + 300, -15.8, 0, true);
     }
 
-    // ZONE 5: GOMTI NAGAR & RIVERFRONT (GLSL Shimmering Gomti River + Sailboats + Ambedkar Elephants)
+    // ZONE 5: GOMTI NAGAR & RIVERFRONT (GLSL Shimmering Gomti River + Promenade Wall + Sailboats + Ambedkar Elephants)
     {
       const baseS = 4 * ZONE_LEN;
-      const river = new THREE.Mesh(new THREE.PlaneGeometry(195, ZONE_LEN + 30), gomtiWaterMat);
+      const river = new THREE.Mesh(new THREE.PlaneGeometry(210, ZONE_LEN + 40), gomtiWaterMat);
       river.rotation.x = -Math.PI / 2;
-      addTrackItem(river, baseS + 300, -108, -0.3, false);
+      addTrackItem(river, baseS + 300, -118, -1.6, true);
 
-      // Scenic Gomti Sailboats & Riverfront Promenade Railings
+      for (let off = 60; off <= 540; off += 80) {
+        const wall = makeMesh(new THREE.BoxGeometry(1.1, 1.3, 82), { map: pinkSandMaps.map, outline: true });
+        wall.position.y = 0.65;
+        addTrackItem(wall, baseS + off, -13.2, 0, true);
+      }
+
+      // Scenic Gomti Sailboats
       for (let off = 140; off <= 460; off += 160) {
         const boat = new THREE.Group();
         const hull = makeMesh(new THREE.BoxGeometry(2.6, 1.0, 7.5), { color: 0xfff8e7, outline: true });
@@ -1235,7 +1380,7 @@ function Scene3D({
         const sail = makeMesh(new THREE.ConeGeometry(2.4, 6.2, 4), { color: 0xff7b00, outline: true });
         sail.position.y = 3.8;
         boat.add(sail);
-        addTrackItem(boat, baseS + off, -26, 0, true);
+        addTrackItem(boat, baseS + off, -32, -1.2, true);
       }
 
       for (let off = 90; off <= 510; off += 70) {
@@ -1257,53 +1402,101 @@ function Scene3D({
       addTrackItem(stupa, baseS + 300, 42, 0, false);
     }
 
-    // ZONE 6: ALAMBAGH & CHARBAGH RAILWAY STATION
+    // ZONE 6: ALAMBAGH & CHARBAGH RAILWAY STATION (Indo-Saracenic Portico + Domes + Transit Signs)
     {
       const baseS = 5 * ZONE_LEN;
       const station = new THREE.Group();
       const sMain = makeMesh(new THREE.BoxGeometry(24, 18, 120), { map: redBrickMaps.map, bumpMap: redBrickMaps.bumpMap, outline: true, castShadow: true });
       sMain.position.y = 9;
       station.add(sMain);
+      const portico = makeMesh(new THREE.BoxGeometry(8, 12, 34), { map: sandstoneMaps.map, outline: true });
+      portico.position.set(-14, 6, 0);
+      station.add(portico);
+      const charbaghSign = makeMesh(new THREE.BoxGeometry(0.5, 3.6, 22), {
+        map: TextureFactory.createSignBoard('CHARBAGH JUNCTION', '★ LUCKNOW HERITAGE TERMINUS ★', '#7f1d1d', '#991b1b', aniso),
+        emissive: 0xffffff,
+        emissiveIntensity: 0.3,
+        nightEmissive: 1.25,
+        outline: true
+      });
+      charbaghSign.position.set(-18.3, 10.5, 0);
+      station.add(charbaghSign);
       [-40, 0, 40].forEach((dz, i) => {
         const dome = makeMesh(new THREE.SphereGeometry(i === 1 ? 9.5 : 6.0, 14, 10), { color: 0xffffff, outline: true });
         dome.position.set(0, 20.5, dz);
         station.add(dome);
       });
-      addTrackItem(station, baseS + 300, 30, 0, true);
-      for (let off = 100; off <= 520; off += 100) {
-        addTrackItem(buildLamp(-1), baseS + off, -12.0, 0, true);
-        addTrackItem(buildTree(), baseS + off, -16.0, 0, false);
-      }
+      addTrackItem(station, baseS + 300, 32, 0, true);
     }
 
     // 10. SHOWROOM-GRADE SCULPTED 3D AUTO-RICKSHAW + 4 ARTICULATED DRIVERS
     const autoRoot = new THREE.Group();
     scene.add(autoRoot);
 
-    let autoTiltGroup = null;
-    let frontWheelPivot = null;
-    let wiperPivot = null;
-    let nimbuGroup = null;
-    let headlightCones = null;
-    let nitroFlameL = null;
-    let nitroFlameR = null;
-    let driverRoot = null;
-    let driverLeftArm = null;
-    let driverRightLeg = null;
-    let attackSwoop = null;
-    const autoWheels = [];
+    const vehicleChassisGroup = new THREE.Group();
+    autoRoot.add(vehicleChassisGroup);
 
-    function rebuildPlayerAuto(aId, dId, sloganText) {
-      while (autoRoot.children.length > 0) autoRoot.remove(autoRoot.children[0]);
+    const autoHeadLight = new THREE.PointLight(0xffe9a3, 2.5, 34, 1.5);
+    autoHeadLight.position.set(0, 1.8, -5.2);
+    autoRoot.add(autoHeadLight);
+
+    let autoTiltGroup: THREE.Group | null = null;
+    let frontWheelPivot: THREE.Group | null = null;
+    let wiperPivot: THREE.Group | null = null;
+    let nimbuGroup: THREE.Group | null = null;
+    let headlightCones: THREE.Group | null = null;
+    let nitroFlameL: THREE.Mesh | null = null;
+    let nitroFlameR: THREE.Mesh | null = null;
+    let driverRoot: THREE.Group | null = null;
+    let driverLeftArm: THREE.Group | null = null;
+    let driverRightArm: THREE.Group | null = null;
+    let driverRightLeg: THREE.Group | null = null;
+    let attackSwoop: THREE.Mesh | null = null;
+    const autoWheels: THREE.Group[] = [];
+
+    function disposeGroupResources(group: THREE.Object3D) {
+      const disposedGeos = new Set<THREE.BufferGeometry>();
+      const disposedMats = new Set<THREE.Material>();
+      group.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.geometry && !disposedGeos.has(mesh.geometry)) {
+          disposedGeos.add(mesh.geometry);
+          mesh.geometry.dispose();
+        }
+        const bundles = mesh.userData?.styleBundle;
+        const mats: THREE.Material[] = [];
+        if (Array.isArray(mesh.material)) mats.push(...mesh.material);
+        else if (mesh.material) mats.push(mesh.material);
+        if (bundles) {
+          [bundles.comicMat, bundles.pbrMat, bundles.cyberMat].forEach((bm) => {
+            if (bm) mats.push(bm);
+          });
+        }
+        mats.forEach((m) => {
+          if (m && m !== inkMat && !disposedMats.has(m)) {
+            disposedMats.add(m);
+            const stdMat = m as THREE.MeshStandardMaterial;
+            if (stdMat.map && stdMat.map.image instanceof HTMLCanvasElement) {
+              stdMat.map.dispose();
+            }
+            m.dispose();
+          }
+        });
+      });
+    }
+
+    function rebuildPlayerAuto(aId: string, dId: string, sloganText: string) {
+      disposeGroupResources(vehicleChassisGroup);
+      while (vehicleChassisGroup.children.length > 0) vehicleChassisGroup.remove(vehicleChassisGroup.children[0]);
       autoWheels.length = 0;
 
       const autoCfg = GAME_DATA.AUTO_CATALOG.find((a) => a.id === aId) || GAME_DATA.AUTO_CATALOG[0];
       const drvCfg = GAME_DATA.DRIVER_CATALOG.find((d) => d.id === dId) || GAME_DATA.DRIVER_CATALOG[0];
 
       autoTiltGroup = new THREE.Group();
-      autoRoot.add(autoTiltGroup);
+      vehicleChassisGroup.add(autoTiltGroup);
 
-      const paintOpts = (color, extra = {}) => ({
+      const paintOpts = (color: number, extra: Record<string, any> = {}) => ({
         color,
         clearcoat: 1.0,
         roughness: 0.24,
@@ -1333,9 +1526,22 @@ function Scene3D({
       rearBack.position.set(0, 2.0, 1.66);
       autoTiltGroup.add(rearBack);
 
+      // Rear Engine Louvers (Ventilation Slats)
+      for (let lv = 0; lv < 4; lv++) {
+        const louver = makeMesh(new THREE.BoxGeometry(1.48, 0.055, 0.08), {
+          color: 0x161922,
+          metalness: 0.65,
+          roughness: 0.35,
+          dynamic: true
+        });
+        louver.position.set(0, 1.52 + lv * 0.11, 1.95);
+        louver.rotation.x = 0.25;
+        autoTiltGroup.add(louver);
+      }
+
       const spareTire = makeMesh(new THREE.CylinderGeometry(0.4, 0.4, 0.22, 14), paintOpts(0x1b1d24, { clearcoat: 0 }));
       spareTire.rotation.x = Math.PI / 2;
-      spareTire.position.set(0, 1.95, 2.04);
+      spareTire.position.set(0, 2.04, 2.04);
       autoTiltGroup.add(spareTire);
 
       const bullbar = makeMesh(new THREE.TorusGeometry(0.98, autoCfg.acc.heavyBar ? 0.12 : 0.075, 8, 18, Math.PI), paintOpts(0xf1f5f9, { metalness: 0.95, roughness: 0.12 }));
@@ -1354,6 +1560,34 @@ function Scene3D({
       windGlass.rotation.x = 0.2;
       autoTiltGroup.add(windGlass);
 
+      // Left & Right Side Mirrors
+      [-1, 1].forEach((side) => {
+        const stalk = makeMesh(new THREE.BoxGeometry(0.28, 0.05, 0.05), { color: 0x1e293b, metalness: 0.8, dynamic: true });
+        stalk.position.set(side * 1.06, 2.18, -1.56);
+        autoTiltGroup.add(stalk);
+        const mirrorPod = makeMesh(new THREE.BoxGeometry(0.24, 0.18, 0.1), paintOpts(autoCfg.trim, { metalness: 0.85 }));
+        mirrorPod.position.set(side * 1.22, 2.22, -1.55);
+        mirrorPod.rotation.y = side * -0.25;
+        autoTiltGroup.add(mirrorPod);
+      });
+
+      // Glowing Dashboard Console & Handlebar
+      const dashConsole = makeMesh(new THREE.BoxGeometry(1.36, 0.24, 0.34), { color: 0x111827, roughness: 0.6, dynamic: true });
+      dashConsole.position.set(0, 1.66, -1.36);
+      autoTiltGroup.add(dashConsole);
+      const speedoGlow = makeMesh(new THREE.CylinderGeometry(0.11, 0.11, 0.06, 10), {
+        color: 0x00f5d4,
+        emissive: 0x00f5d4,
+        emissiveIntensity: 1.35,
+        dynamic: true
+      });
+      speedoGlow.rotation.x = Math.PI / 2 - 0.3;
+      speedoGlow.position.set(0, 1.81, -1.28);
+      autoTiltGroup.add(speedoGlow);
+      const handleBar = makeMesh(new THREE.BoxGeometry(0.92, 0.07, 0.07), { color: 0xe2e8f0, metalness: 0.9, dynamic: true });
+      handleBar.position.set(0, 1.86, -1.16);
+      autoTiltGroup.add(handleBar);
+
       wiperPivot = new THREE.Group();
       wiperPivot.position.set(0, 1.88, -1.72);
       const blade = makeMesh(new THREE.BoxGeometry(0.05, 0.66, 0.05), { color: 0x11131a, dynamic: true });
@@ -1362,7 +1596,7 @@ function Scene3D({
       autoTiltGroup.add(wiperPivot);
 
       const meter = makeMesh(new THREE.BoxGeometry(0.32, 0.22, 0.18), { color: 0x11131a, emissive: 0x22c55e, emissiveIntensity: 1.1, dynamic: true });
-      meter.position.set(0.55, 1.78, -1.32);
+      meter.position.set(0.55, 1.82, -1.32);
       autoTiltGroup.add(meter);
 
       const seat = makeMesh(new THREE.BoxGeometry(1.75, 0.26, 0.9), paintOpts(0x5c2018, { clearcoat: 0 }));
@@ -1412,6 +1646,12 @@ function Scene3D({
       const nimbu = makeMesh(new THREE.SphereGeometry(0.11, 6, 6), paintOpts(0xffe600, { clearcoat: 0 }));
       nimbu.position.y = -0.18;
       nimbuGroup.add(nimbu);
+      [0, 1].forEach((ci) => {
+        const mirchi = makeMesh(new THREE.ConeGeometry(0.045, 0.16, 6), paintOpts(0x16a34a, { clearcoat: 0 }));
+        mirchi.position.set((ci === 0 ? -0.04 : 0.04), -0.34 - ci * 0.08, 0);
+        mirchi.rotation.x = Math.PI;
+        nimbuGroup.add(mirchi);
+      });
       autoTiltGroup.add(nimbuGroup);
 
       if (autoCfg.acc.rack) {
@@ -1515,14 +1755,26 @@ function Scene3D({
       }
 
       driverLeftArm = new THREE.Group();
-      driverLeftArm.position.set(-0.34, 0.58, 0);
+      driverLeftArm.position.set(-0.34, 0.58, -0.05);
       const armM = makeMesh(new THREE.BoxGeometry(0.18, 0.58, 0.18), paintOpts(drvCfg.shirt, { clearcoat: 0 }));
       armM.position.y = -0.24;
       driverLeftArm.add(armM);
-      const glove = makeMesh(new THREE.SphereGeometry(0.16, 8, 8), paintOpts(0xff2e7e));
-      glove.position.y = -0.56;
-      driverLeftArm.add(glove);
+      const gloveL = makeMesh(new THREE.SphereGeometry(0.16, 8, 8), paintOpts(0xff2e7e));
+      gloveL.position.y = -0.56;
+      driverLeftArm.add(gloveL);
+      driverLeftArm.rotation.x = -0.55;
       driverRoot.add(driverLeftArm);
+
+      driverRightArm = new THREE.Group();
+      driverRightArm.position.set(0.34, 0.58, -0.05);
+      const armR = makeMesh(new THREE.BoxGeometry(0.18, 0.58, 0.18), paintOpts(drvCfg.shirt, { clearcoat: 0 }));
+      armR.position.y = -0.24;
+      driverRightArm.add(armR);
+      const gloveR = makeMesh(new THREE.SphereGeometry(0.16, 8, 8), paintOpts(0xff2e7e));
+      gloveR.position.y = -0.56;
+      driverRightArm.add(gloveR);
+      driverRightArm.rotation.x = -0.55;
+      driverRoot.add(driverRightArm);
 
       driverRightLeg = new THREE.Group();
       driverRightLeg.position.set(0.32, 0.16, 0.05);
@@ -1555,18 +1807,18 @@ function Scene3D({
       frontWheelPivot = new THREE.Group();
       frontWheelPivot.position.set(0, 0.43, -2.04);
       frontWheelPivot.add(buildWheel());
-      autoRoot.add(frontWheelPivot);
+      vehicleChassisGroup.add(frontWheelPivot);
       const rL = buildWheel();
       rL.position.set(-1.06, 0.43, 1.25);
-      autoRoot.add(rL);
+      vehicleChassisGroup.add(rL);
       const rR = buildWheel();
       rR.position.set(1.06, 0.43, 1.25);
-      autoRoot.add(rR);
+      vehicleChassisGroup.add(rR);
     }
 
     rebuildPlayerAuto(propsRef.current.autoId, propsRef.current.driverId, propsRef.current.slogan);
 
-    // 11. NAMED AI RIVALS & JUMPABLE OBSTACLES
+    // 11. SCULPTED NAMED AI RIVAL AUTOS, LUCKNOW LOCAL TRAFFIC & OBSTACLES
     const rivals = [
       { name: 'Bunty Fast', color: 0x0096c7 },
       { name: 'Guddu Drift', color: 0xe63946 },
@@ -1575,12 +1827,33 @@ function Scene3D({
       { name: 'Bablu Rocket', color: 0xf59e0b }
     ].map((def, i) => {
       const g = new THREE.Group();
-      const body = makeMesh(new THREE.BoxGeometry(1.95, 0.92, 3.25), { color: def.color, clearcoat: 0.9, outline: true, castShadow: true });
-      body.position.y = 0.92;
+      const body = makeMesh(new THREE.BoxGeometry(1.96, 0.88, 3.3), { color: def.color, clearcoat: 0.9, outline: true, castShadow: true });
+      body.position.set(0, 0.92, 0.1);
       g.add(body);
+      const nose = makeMesh(new THREE.CylinderGeometry(0.9, 0.98, 1.2, 12, 1, false, -Math.PI / 2, Math.PI), { color: def.color, clearcoat: 0.9, outline: true });
+      nose.position.set(0, 1.12, -1.52);
+      nose.rotation.y = Math.PI;
+      g.add(nose);
       const roof = makeMesh(new THREE.BoxGeometry(2.0, 0.24, 3.0), { color: 0x1e2028, outline: true });
-      roof.position.y = 2.65;
+      roof.position.y = 2.62;
       g.add(roof);
+      const wind = makeMesh(new THREE.BoxGeometry(1.62, 0.85, 0.14), { color: 0x8be9fd, transparent: true, opacity: 0.5 });
+      wind.position.set(0, 2.08, -1.42);
+      wind.rotation.x = 0.18;
+      g.add(wind);
+      const drvHead = makeMesh(new THREE.SphereGeometry(0.24, 8, 8), { color: 0xc68642, outline: true });
+      drvHead.position.set(0, 2.15, -0.5);
+      g.add(drvHead);
+      [
+        [0, 0.4, -1.8],
+        [-0.96, 0.4, 1.15],
+        [0.96, 0.4, 1.15]
+      ].forEach(([wx, wy, wz]) => {
+        const w = makeMesh(new THREE.CylinderGeometry(0.38, 0.38, 0.24, 10), { color: 0x18181b });
+        w.rotation.z = Math.PI / 2;
+        w.position.set(wx, wy, wz);
+        g.add(w);
+      });
       const badge = new THREE.Sprite(new THREE.SpriteMaterial({ map: TextureFactory.createRivalBadge(def.name), transparent: true }));
       badge.position.set(0, 3.75, 0);
       badge.scale.set(3.2, 0.8, 1);
@@ -1596,6 +1869,64 @@ function Scene3D({
         weaveTimer: 2 + i,
         spinTimer: 0,
         spinVX: 0,
+        nearMissed: false,
+        overtaken: false
+      };
+    });
+
+    // Classic Lucknow Street Traffic: E-Rickshaws, Cycle-Rickshaws & Scooters
+    const localTraffic = [
+      { kind: 'erick', color: 0x10b981 },
+      { kind: 'scooter', color: 0x3b82f6 },
+      { kind: 'cycle', color: 0xef4444 },
+      { kind: 'erick', color: 0x06b6d4 },
+      { kind: 'scooter', color: 0xf59e0b },
+      { kind: 'cycle', color: 0x8b5cf6 }
+    ].map((def, i) => {
+      const g = new THREE.Group();
+      if (def.kind === 'erick') {
+        const base = makeMesh(new THREE.BoxGeometry(1.75, 0.72, 2.8), { color: def.color, outline: true, castShadow: true });
+        base.position.y = 0.76;
+        g.add(base);
+        const top = makeMesh(new THREE.BoxGeometry(1.8, 0.18, 2.6), { color: 0xf8fafc, outline: true });
+        top.position.y = 2.38;
+        g.add(top);
+        [[-0.8, -1.0], [0.8, -1.0], [-0.8, 1.0], [0.8, 1.0]].forEach(([px, pz]) => {
+          const p = makeMesh(new THREE.CylinderGeometry(0.05, 0.05, 1.4, 6), { color: 0x1e293b });
+          p.position.set(px, 1.7, pz);
+          g.add(p);
+        });
+      } else if (def.kind === 'cycle') {
+        const seat = makeMesh(new THREE.BoxGeometry(1.45, 0.65, 1.4), { color: def.color, outline: true, castShadow: true });
+        seat.position.set(0, 0.85, 0.45);
+        g.add(seat);
+        const hood = makeMesh(new THREE.CylinderGeometry(0.75, 0.75, 1.45, 10, 1, false, 0, Math.PI), { color: 0x1e293b, outline: true });
+        hood.rotation.z = Math.PI / 2;
+        hood.position.set(0, 1.75, 0.5);
+        g.add(hood);
+        const rider = makeMesh(new THREE.CylinderGeometry(0.22, 0.25, 0.9, 6), { color: 0xfde68a, outline: true });
+        rider.position.set(0, 1.35, -0.7);
+        g.add(rider);
+      } else {
+        const scoot = makeMesh(new THREE.BoxGeometry(0.65, 0.75, 1.9), { color: def.color, outline: true, castShadow: true });
+        scoot.position.y = 0.65;
+        g.add(scoot);
+        const rider = makeMesh(new THREE.CylinderGeometry(0.22, 0.25, 0.95, 6), { color: 0x1e293b, outline: true });
+        rider.position.set(0, 1.45, 0.1);
+        g.add(rider);
+        const helm = makeMesh(new THREE.SphereGeometry(0.24, 8, 8), { color: 0xffd43b, outline: true });
+        helm.position.set(0, 2.05, 0.05);
+        g.add(helm);
+      }
+      scene.add(g);
+      return {
+        kind: def.kind,
+        mesh: g,
+        s: 150 + i * 240,
+        lat: LANE_X[(i + 1) % 3],
+        targetLat: LANE_X[(i + 1) % 3],
+        speed: def.kind === 'cycle' ? 14 : def.kind === 'erick' ? 19 : 25,
+        weaveTimer: 3 + i,
         nearMissed: false
       };
     });
@@ -1620,12 +1951,12 @@ function Scene3D({
       return { mesh: g, type, s: 120 + i * 140, lat: LANE_X[(i + 1) % 3], triggered: false };
     });
 
-    const particles = [];
+    const particles: Array<{ mesh: THREE.Mesh; vx: number; vy: number; vz: number; life: number; maxLife: number; isSpark: boolean }> = [];
     const sphereGeo = new THREE.SphereGeometry(0.28, 6, 6);
     const sparkGeo = new THREE.OctahedronGeometry(0.22, 0);
 
-    function spawnParticle(x, y, z, vx, vy, vz, colorHex, life, isSpark = false) {
-      if (particles.length > 65) return;
+    function spawnParticle(x: number, y: number, z: number, vx: number, vy: number, vz: number, colorHex: number, life: number, isSpark = false) {
+      if (particles.length > 70) return;
       const m = new THREE.Mesh(
         isSpark ? sparkGeo : sphereGeo,
         new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.9 })
@@ -1635,9 +1966,9 @@ function Scene3D({
       particles.push({ mesh: m, vx, vy, vz, life, maxLife: life, isSpark });
     }
 
-    const shockRings = [];
+    const shockRings: Array<{ mesh: THREE.Mesh; life: number; maxLife: number; maxScale: number }> = [];
     const ringGeo = new THREE.TorusGeometry(0.9, 0.1, 6, 20);
-    function spawnShockRing(x, y, z, colorHex = 0xffea00, maxScale = 6.5) {
+    function spawnShockRing(x: number, y: number, z: number, colorHex = 0xffea00, maxScale = 6.5) {
       const m = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.9 }));
       m.rotation.x = Math.PI / 2;
       m.position.set(x, y, z);
@@ -1667,8 +1998,8 @@ function Scene3D({
       return { mesh: g, type, s: 95 + i * 165, lat: LANE_X[(i * 2) % 3], active: true, phase: i * 0.8 };
     });
 
-    // Instanced Roadside Gulmohar Canopies & Trunks
-    const INST_COUNT = 28;
+    // Instanced Roadside Gulmohar Trees & Heritage Streetlamps
+    const INST_COUNT = 36;
     const instTrunks = new THREE.InstancedMesh(
       new THREE.CylinderGeometry(0.24, 0.4, 4.4, 7),
       new THREE.MeshStandardMaterial({ color: 0x5c3d2e, roughness: 0.9 }),
@@ -1679,19 +2010,28 @@ function Scene3D({
       new THREE.MeshToonMaterial({ color: 0xff5a1f, gradientMap: toonGrad }),
       INST_COUNT
     );
+    const instLampPoles = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(0.1, 0.16, 8.2, 6),
+      new THREE.MeshStandardMaterial({ color: 0x1d2028, metalness: 0.7, roughness: 0.35 }),
+      INST_COUNT
+    );
+    const instLampGlobes = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(0.42, 8, 6),
+      new THREE.MeshStandardMaterial({ color: 0xfff4c2, emissive: 0xffbd4a, emissiveIntensity: 0.7 }),
+      INST_COUNT
+    );
     instTrunks.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     instCanopies.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    scene.add(instTrunks, instCanopies);
+    instLampPoles.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    instLampGlobes.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    scene.add(instTrunks, instCanopies, instLampPoles, instLampGlobes);
     const instSlots = Array.from({ length: INST_COUNT }, (_, i) => ({
       s: i * (TOTAL_LEN / INST_COUNT),
-      lat: i % 2 === 0 ? -14.2 : 14.2,
+      lat: i % 2 === 0 ? -14.8 : 14.8,
+      lampLat: i % 2 === 0 ? 12.2 : -12.2,
       scale: 0.85 + (i % 4) * 0.14
     }));
     const dummyObj = new THREE.Object3D();
-
-    const autoHeadLight = new THREE.PointLight(0xffe9a3, 2.5, 34, 1.5);
-    autoHeadLight.position.set(0, 1.8, -5.2);
-    autoRoot.add(autoHeadLight);
 
     // Mutable 60fps Simulation State
     const sim = {
@@ -1701,15 +2041,18 @@ function Scene3D({
       autoVLat: 0,
       autoY: 0,
       autoVY: 0,
+      airTime: 0,
       isGrounded: true,
       landingSquat: 0,
       nitro: 100,
       boosting: false,
+      wasBoosting: false,
       boostSurge: 0,
       score: 0,
       combo: 1,
       comboTimer: 0,
       koCount: 0,
+      overtakes: 0,
       activeZone: 0,
       lastRumiDist: -999,
       attackSide: 0,
@@ -1725,6 +2068,7 @@ function Scene3D({
       lastPY: 0,
       orbitYaw: 0.55,
       orbitPitch: 0.22,
+      orbitDist: 13.5,
       lastAutoId: propsRef.current.autoId,
       lastDriverId: propsRef.current.driverId,
       lastSlogan: propsRef.current.slogan,
@@ -1739,13 +2083,13 @@ function Scene3D({
       return { speed: a.speed + d.speed, accel: a.accel + d.accel, nitro: a.nitro + d.nitro, combat: a.combat + d.combat };
     }
 
-    function applyRenderStyle(style) {
-      const applyBundle = (b) => {
+    function applyRenderStyle(style: string) {
+      const applyBundle = (b: { mesh: THREE.Mesh; comicMat: THREE.Material; pbrMat: THREE.Material; cyberMat: THREE.Material; outlineMesh: THREE.Mesh | null }) => {
         b.mesh.material = style === 'comic' ? b.comicMat : style === 'pbr' ? b.pbrMat : b.cyberMat;
         if (b.outlineMesh) b.outlineMesh.visible = style === 'comic';
       };
       styledRegistry.forEach(applyBundle);
-      autoRoot.traverse((obj) => {
+      vehicleChassisGroup.traverse((obj) => {
         if (obj.userData && obj.userData.styleBundle) applyBundle(obj.userData.styleBundle);
       });
       if (headlightCones) headlightCones.visible = propsRef.current.timeOfDay === 'night' || style === 'cyber';
@@ -1754,20 +2098,46 @@ function Scene3D({
       renderer.toneMappingExposure = style === 'cyber' ? 1.24 : style === 'comic' ? 1.14 : 1.08;
     }
 
-    function applyLighting(tod) {
-      const presets = {
-        golden: { top: 0x2a1b59, mid: 0xc9556b, hor: 0xffb86b, dir: 0xffb366, dirI: 2.35, fog: 0xe38f6a, stars: 0.0, nf: 0 },
-        night: { top: 0x050816, mid: 0x111936, hor: 0x242859, dir: 0x7aa4ff, dirI: 0.95, fog: 0x121633, stars: 1.0, nf: 1 },
-        morning: { top: 0x3b8eea, mid: 0x8cc9f5, hor: 0xffe4c4, dir: 0xfff0d4, dirI: 2.15, fog: 0xdfeaf5, stars: 0.0, nf: 0 }
+    function applyLighting(tod: string) {
+      const presets: Record<string, {
+        top: number; mid: number; hor: number; dir: number; dirI: number; fog: number; fogDens: number;
+        stars: number; nf: number; hemiSky: number; hemiGnd: number; hemiI: number; envI: number;
+        sunCol: number; sunScale: number; wDeep: number; wBright: number; wShim: number;
+      }> = {
+        golden: {
+          top: 0x2a1b59, mid: 0xc9556b, hor: 0xffb86b, dir: 0xffb366, dirI: 2.35, fog: 0xe38f6a, fogDens: 0.0016,
+          stars: 0.0, nf: 0, hemiSky: 0xffc994, hemiGnd: 0x4a356e, hemiI: 1.15, envI: 1.0,
+          sunCol: 0xfff0a3, sunScale: 1.0, wDeep: 0x0a5c94, wBright: 0x24add9, wShim: 0xffedb8
+        },
+        night: {
+          top: 0x050816, mid: 0x111936, hor: 0x242859, dir: 0x7aa4ff, dirI: 0.95, fog: 0x121633, fogDens: 0.0018,
+          stars: 1.0, nf: 1, hemiSky: 0x4768b5, hemiGnd: 0x111322, hemiI: 0.85, envI: 0.65,
+          sunCol: 0xdbeafe, sunScale: 0.55, wDeep: 0x061938, wBright: 0x0e4d7a, wShim: 0x38bdf8
+        },
+        morning: {
+          top: 0x3b8eea, mid: 0x8cc9f5, hor: 0xffe4c4, dir: 0xfff0d4, dirI: 2.15, fog: 0xdfeaf5, fogDens: 0.0021,
+          stars: 0.0, nf: 0, hemiSky: 0xdbeafe, hemiGnd: 0x8b7355, hemiI: 1.25, envI: 1.1,
+          sunCol: 0xfff8dc, sunScale: 0.85, wDeep: 0x0d7490, wBright: 0x38bdf8, wShim: 0xffffff
+        }
       };
       const p = presets[tod] || presets.golden;
       skyUniforms.topColor.value.setHex(p.top);
       skyUniforms.midColor.value.setHex(p.mid);
       skyUniforms.horizonColor.value.setHex(p.hor);
+      skyUniforms.sunColor.value.setHex(p.sunCol);
+      skyUniforms.sunScale.value = p.sunScale;
       skyUniforms.starIntensity.value = p.stars;
+      waterUniforms.uDeepColor.value.setHex(p.wDeep);
+      waterUniforms.uBrightColor.value.setHex(p.wBright);
+      waterUniforms.uShimmerColor.value.setHex(p.wShim);
       dirLight.color.setHex(p.dir);
       dirLight.intensity = p.dirI;
-      scene.fog.color.setHex(p.fog);
+      hemiLight.color.setHex(p.hemiSky);
+      hemiLight.groundColor.setHex(p.hemiGnd);
+      hemiLight.intensity = p.hemiI;
+      scene.environmentIntensity = p.envI;
+      scene.fog = new THREE.FogExp2(p.fog, p.fogDens);
+      (instLampGlobes.material as THREE.MeshStandardMaterial).emissiveIntensity = p.nf ? 2.4 : 0.45;
       nightGlowRegistry.forEach((g) => {
         const v = THREE.MathUtils.lerp(g.day, g.night, p.nf);
         g.comicMat.emissiveIntensity = v;
@@ -1777,6 +2147,24 @@ function Scene3D({
       if (headlightCones) headlightCones.visible = tod === 'night' || propsRef.current.renderStyle === 'cyber';
       autoHeadLight.intensity = tod === 'night' || propsRef.current.renderStyle === 'cyber' ? 22 : 2.5;
     }
+
+    applyRenderStyle(propsRef.current.renderStyle);
+    applyLighting(propsRef.current.timeOfDay);
+
+    const emitTelemetry = (nearbyTarget: { name: string; side: string } | null = null) => {
+      callbacksRef.current.onTelemetry({
+        score: sim.score,
+        combo: sim.combo,
+        koCount: sim.koCount,
+        overtakes: sim.overtakes,
+        speedKmh: Math.round(sim.speed * 1.72),
+        nitro: Math.round(sim.nitro),
+        boosting: sim.boosting,
+        progress: (sim.worldDist / TOTAL_LEN) * 100,
+        rivalDots: rivals.map((r) => (r.s / TOTAL_LEN) * 100),
+        nearbyTarget
+      });
+    };
 
     const triggerJump = (isRamp = false) => {
       if (propsRef.current.paused || propsRef.current.garageOpen) return;
@@ -1813,15 +2201,22 @@ function Scene3D({
     };
 
     actionRef.current = {
-      setKey: (k, v) => {
+      setKey: (k: keyof typeof sim.keys, v: boolean) => {
         soundEngine.init();
         sim.keys[k] = v;
+      },
+      clearKeys: () => {
+        sim.keys.left = false;
+        sim.keys.right = false;
+        sim.keys.up = false;
+        sim.keys.down = false;
+        sim.keys.boost = false;
       },
       jump: () => {
         soundEngine.init();
         triggerJump(false);
       },
-      attack: (s) => {
+      attack: (s: number) => {
         soundEngine.init();
         triggerAttack(s);
       },
@@ -1835,38 +2230,56 @@ function Scene3D({
             rv.targetLat = rv.lat >= sim.autoLat ? Math.min(6.4, rv.targetLat + 4.2) : Math.max(-6.4, rv.targetLat - 4.2);
           }
         });
+        localTraffic.forEach((tf) => {
+          const ds = wrapDelta(tf.s - sim.worldDist, TOTAL_LEN);
+          if (ds > -4 && ds < 40 && Math.abs(tf.lat - sim.autoLat) < 5.5) {
+            tf.targetLat = tf.lat >= sim.autoLat ? Math.min(6.6, tf.targetLat + 4.6) : Math.max(-6.6, tf.targetLat - 4.6);
+          }
+        });
         callbacksRef.current.onCallout('PEEP PEEP!', 'SONIC LANE CLEAR!', 'gold');
       },
-      teleport: (idx) => {
+      teleport: (idx: number) => {
         soundEngine.init();
         const z = GAME_DATA.LUCKNOW_ZONES[idx];
         sim.worldDist = z.startS + 5;
         sim.autoLat = 0;
         sim.autoVLat = 0;
+        sim.activeZone = idx;
+        callbacksRef.current.onZoneChange(idx, false);
         callbacksRef.current.onCallout(z.short.toUpperCase() + '!', 'INSTANT TELEPORT', 'cyan');
         soundEngine.playPickup(true);
+        emitTelemetry(null);
       },
       restart: () => {
         sim.worldDist = 0;
+        sim.speed = 44;
         sim.score = 0;
         sim.combo = 1;
+        sim.comboTimer = 0;
         sim.koCount = 0;
+        sim.overtakes = 0;
         sim.nitro = 100;
+        sim.boostSurge = 0;
         sim.autoLat = 0;
+        sim.autoVLat = 0;
         sim.autoY = 0;
         sim.autoVY = 0;
+        sim.airTime = 0;
         sim.isGrounded = true;
+        sim.activeZone = 0;
+        callbacksRef.current.onZoneChange(0, false);
         callbacksRef.current.onCallout('CHALO LUCKNOW!', 'FRESH RUN STARTED', 'gold');
+        emitTelemetry(null);
       }
     };
 
-    const onPointerDown = (e) => {
+    const onPointerDown = (e: PointerEvent) => {
       soundEngine.init();
       sim.isDragging = true;
       sim.lastPX = e.clientX;
       sim.lastPY = e.clientY;
     };
-    const onPointerMove = (e) => {
+    const onPointerMove = (e: PointerEvent) => {
       if (!sim.isDragging) return;
       sim.orbitYaw -= (e.clientX - sim.lastPX) * 0.008;
       sim.orbitPitch = THREE.MathUtils.clamp(sim.orbitPitch + (e.clientY - sim.lastPY) * 0.006, 0.08, 1.0);
@@ -1874,17 +2287,31 @@ function Scene3D({
       sim.lastPY = e.clientY;
     };
     const onPointerUp = () => (sim.isDragging = false);
+    const onWheel = (e: WheelEvent) => {
+      if (propsRef.current.garageOpen || propsRef.current.cameraMode === 'orbit' || propsRef.current.mode === 'yatra') {
+        sim.orbitDist = THREE.MathUtils.clamp(sim.orbitDist + e.deltaY * 0.01, 7.5, 24.0);
+      }
+    };
+    const onWindowBlur = () => {
+      actionRef.current?.clearKeys();
+      sim.isDragging = false;
+    };
     const onResize = () => {
       camera.aspect = window.innerWidth / window.innerHeight;
       camera.updateProjectionMatrix();
       renderer.setPixelRatio(propsRef.current.dprSetting);
       renderer.setSize(window.innerWidth, window.innerHeight, false);
-      if (composer) composer.setSize(window.innerWidth, window.innerHeight);
+      if (composer) {
+        composer.setPixelRatio(propsRef.current.dprSetting);
+        composer.setSize(window.innerWidth, window.innerHeight);
+      }
     };
 
     canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('wheel', onWheel, { passive: true });
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('blur', onWindowBlur);
     window.addEventListener('resize', onResize);
 
     // 60 FPS Main Render & Simulation Loop
@@ -1892,6 +2319,7 @@ function Scene3D({
     let prev = performance.now();
     let lastHudSync = 0;
     let fumeCD = 0;
+    let dustCD = 0;
     let sparkCD = 0;
     const camDesired = new THREE.Vector3();
     const camLook = new THREE.Vector3();
@@ -1901,7 +2329,7 @@ function Scene3D({
       else renderer.render(scene, camera);
     };
 
-    const animate = (now) => {
+    const animate = (now: number) => {
       rafId = requestAnimationFrame(animate);
       const dt = Math.min((now - prev) / 1000, 0.05);
       prev = now;
@@ -1930,14 +2358,19 @@ function Scene3D({
         sim.lastDpr = cur.dprSetting;
         renderer.setPixelRatio(cur.dprSetting);
         renderer.setSize(window.innerWidth, window.innerHeight, false);
+        if (composer) {
+          composer.setPixelRatio(cur.dprSetting);
+          composer.setSize(window.innerWidth, window.innerHeight);
+        }
       }
 
       if (cur.garageOpen) {
         soundEngine.updateEngine(0, false, true);
         if (!sim.isDragging) sim.orbitYaw += dt * 0.48;
-        const ox = sim.autoLat + Math.sin(sim.orbitYaw) * Math.cos(sim.orbitPitch) * 10.0;
-        const oy = 2.0 + Math.sin(sim.orbitPitch) * 10.0;
-        const oz = Math.cos(sim.orbitYaw) * Math.cos(sim.orbitPitch) * 10.0;
+        const gDist = THREE.MathUtils.clamp(sim.orbitDist, 7.5, 15.0);
+        const ox = sim.autoLat + Math.sin(sim.orbitYaw) * Math.cos(sim.orbitPitch) * gDist;
+        const oy = 2.0 + Math.sin(sim.orbitPitch) * gDist;
+        const oz = Math.cos(sim.orbitYaw) * Math.cos(sim.orbitPitch) * gDist;
         camera.position.lerp(camDesired.set(ox, Math.max(1.5, oy), oz), dt * 7);
         camera.lookAt(sim.autoLat + 1.2, 1.7, 0);
         renderFrame();
@@ -1958,9 +2391,16 @@ function Scene3D({
 
       const st = getStats();
       const manualSteer = (sim.keys.right ? 1 : 0) - (sim.keys.left ? 1 : 0);
-      const steer = cur.mode === 'yatra' && manualSteer === 0 ? THREE.MathUtils.clamp(-sim.autoLat * 0.4, -0.6, 0.6) : manualSteer;
+      const steer = cur.mode === 'yatra' && cur.cruiseAssist && manualSteer === 0
+        ? THREE.MathUtils.clamp(-sim.autoLat * 0.4, -0.6, 0.6)
+        : manualSteer;
 
       sim.boosting = (sim.keys.boost && sim.nitro > 4) || sim.boostSurge > 0;
+      if (sim.boosting && !sim.wasBoosting) {
+        soundEngine.playNitroWhoosh();
+      }
+      sim.wasBoosting = sim.boosting;
+
       if (sim.boostSurge > 0) sim.boostSurge -= dt;
       else if (sim.keys.boost && sim.nitro > 0) sim.nitro = Math.max(0, sim.nitro - (34 - st.nitro * 0.1) * dt);
       else sim.nitro = Math.min(100, sim.nitro + (10 + st.nitro * 0.08) * dt);
@@ -1969,8 +2409,12 @@ function Scene3D({
       const targetSpd =
         cur.mode === 'yatra'
           ? sim.boosting
-            ? 56
-            : 28
+            ? 56 + speedBonus * 0.4
+            : sim.keys.up
+              ? 42
+              : sim.keys.down
+                ? 18
+                : 28
           : sim.boosting
             ? 78 + speedBonus
             : sim.keys.up
@@ -1990,7 +2434,15 @@ function Scene3D({
         spawnParticle(sim.autoLat + (sim.autoVLat > 0 ? -1.0 : 1.0), 0.3, 1.3, -sim.autoVLat * 0.4, 2.5 + Math.random() * 2, 4, 0xffd43b, 0.35, true);
       }
 
+      dustCD -= dt;
+      if (sim.isGrounded && sim.speed > 36 && dustCD <= 0) {
+        dustCD = sim.boosting ? 0.055 : 0.095;
+        const side = Math.random() > 0.5 ? -1.06 : 1.06;
+        spawnParticle(sim.autoLat + side, 0.25, 1.45, (Math.random() - 0.5) * 1.4, 0.9 + Math.random() * 0.8, sim.speed * 0.25, 0xd6c7b2, 0.38, false);
+      }
+
       if (!sim.isGrounded) {
+        sim.airTime += dt;
         sim.autoY += sim.autoVY * dt;
         sim.autoVY -= 36 * dt;
         if (sim.autoY <= 0) {
@@ -2004,6 +2456,13 @@ function Scene3D({
             const a = (i / 8) * Math.PI * 2;
             spawnParticle(sim.autoLat, 0.25, 0, Math.cos(a) * 5, 1.2, Math.sin(a) * 5, 0xf5ebe0, 0.4, false);
           }
+          if (sim.airTime > 0.65) {
+            const airPts = Math.round(sim.airTime * 160) * sim.combo;
+            sim.score += airPts;
+            sim.nitro = Math.min(100, sim.nitro + 14);
+            callbacksRef.current.onCallout('AIRTIME BONUS!', `+${airPts} PTS • ${sim.airTime.toFixed(1)}S`, 'lime');
+          }
+          sim.airTime = 0;
         }
       }
       if (sim.landingSquat > 0) sim.landingSquat = Math.max(0, sim.landingSquat - dt * 1.5);
@@ -2012,7 +2471,7 @@ function Scene3D({
       const newZone = Math.floor(sim.worldDist / ZONE_LEN) % NUM_ZONES;
       if (newZone !== sim.activeZone) {
         sim.activeZone = newZone;
-        callbacksRef.current.onZoneChange(newZone);
+        callbacksRef.current.onZoneChange(newZone, true);
       }
 
       if (cur.mode === 'race') sim.score += Math.round(sim.speed * dt * 0.35);
@@ -2051,6 +2510,8 @@ function Scene3D({
           dummyObj.updateMatrix();
           instTrunks.setMatrixAt(idx, dummyObj.matrix);
           instCanopies.setMatrixAt(idx, dummyObj.matrix);
+          instLampPoles.setMatrixAt(idx, dummyObj.matrix);
+          instLampGlobes.setMatrixAt(idx, dummyObj.matrix);
         } else {
           const wx = getRoadX(slot.s) - baseX + slot.lat;
           const wy = getRoadY(slot.s) - baseY;
@@ -2064,17 +2525,30 @@ function Scene3D({
           dummyObj.scale.set(slot.scale, slot.scale * 0.72, slot.scale);
           dummyObj.updateMatrix();
           instCanopies.setMatrixAt(idx, dummyObj.matrix);
+
+          const lx = getRoadX(slot.s) - baseX + slot.lampLat;
+          dummyObj.position.set(lx, wy + 4.1, -ds);
+          dummyObj.rotation.set(0, 0, 0);
+          dummyObj.scale.set(1, 1, 1);
+          dummyObj.updateMatrix();
+          instLampPoles.setMatrixAt(idx, dummyObj.matrix);
+
+          const sideDir = slot.lampLat > 0 ? -1 : 1;
+          dummyObj.position.set(lx + sideDir * 1.1, wy + 8.3, -ds);
+          dummyObj.scale.set(1, 1, 1);
+          dummyObj.updateMatrix();
+          instLampGlobes.setMatrixAt(idx, dummyObj.matrix);
         }
       });
       instTrunks.instanceMatrix.needsUpdate = true;
       instCanopies.instanceMatrix.needsUpdate = true;
+      instLampPoles.instanceMatrix.needsUpdate = true;
+      instLampGlobes.instanceMatrix.needsUpdate = true;
 
-      if (rumiBoostRing) {
+      if (rumiBoostRing && rumiTrackItem) {
         rumiBoostRing.rotation.z = tSec * 2.2;
-        const rumiItem = trackItems[6];
         if (
-          rumiItem &&
-          Math.abs(wrapDelta(rumiItem.s - sim.worldDist, TOTAL_LEN)) < 4.5 &&
+          Math.abs(wrapDelta(rumiTrackItem.s - sim.worldDist, TOTAL_LEN)) < 4.5 &&
           Math.abs(sim.autoLat) < 5.5 &&
           Math.abs(wrapDelta(sim.worldDist - sim.lastRumiDist, TOTAL_LEN)) > 180
         ) {
@@ -2091,7 +2565,7 @@ function Scene3D({
       steamPuffs.forEach((sp) => {
         const p = (tSec * 0.55 + sp.phase) % 1;
         sp.mesh.position.y = sp.baseY + p * 2.0;
-        sp.mesh.material.opacity = (1 - p) * 0.65;
+        (sp.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.65;
       });
 
       autoRoot.position.set(sim.autoLat, sim.autoY, 0);
@@ -2107,7 +2581,7 @@ function Scene3D({
       if (wiperPivot) wiperPivot.rotation.z = Math.sin(tSec * 4.5) * 0.65;
       if (nimbuGroup) nimbuGroup.rotation.z = -sim.autoVLat * 0.03 + Math.sin(tSec * 7.2) * 0.08;
 
-      let nearbyTarget = null;
+      let nearbyTarget: { name: string; side: string } | null = null;
       rivals.forEach((rv) => {
         const ds = wrapDelta(rv.s - sim.worldDist, TOTAL_LEN);
         if (rv.spinTimer <= 0 && Math.abs(ds) < 8.0 && Math.abs(rv.lat - sim.autoLat) < 5.6) {
@@ -2115,7 +2589,7 @@ function Scene3D({
         }
       });
 
-      if (sim.attackTimer > 0) {
+      if (sim.attackTimer > 0 && driverRoot && driverLeftArm && driverRightArm && driverRightLeg && attackSwoop) {
         sim.attackTimer -= dt;
         const swing = Math.sin((1 - sim.attackTimer / 0.34) * Math.PI);
         driverRoot.position.x = sim.attackSide * swing * 0.58;
@@ -2124,6 +2598,7 @@ function Scene3D({
           attackSwoop.position.set(-1.35, 0.4, 0);
           attackSwoop.visible = true;
         } else {
+          driverRightArm.rotation.z = swing * 1.1;
           driverRightLeg.rotation.z = swing * 1.45;
           attackSwoop.position.set(1.35, 0.1, 0);
           attackSwoop.visible = true;
@@ -2154,15 +2629,19 @@ function Scene3D({
             }
           }
         }
-      } else {
-        driverRoot.position.x = THREE.MathUtils.lerp(driverRoot.position.x, 0, dt * 12);
-        driverLeftArm.rotation.z = THREE.MathUtils.lerp(driverLeftArm.rotation.z, 0, dt * 12);
+      } else if (driverRoot && driverLeftArm && driverRightArm && driverRightLeg && attackSwoop) {
+        driverRoot.position.x = THREE.MathUtils.lerp(driverRoot.position.x, steer * 0.14, dt * 10);
+        driverRoot.rotation.z = THREE.MathUtils.lerp(driverRoot.rotation.z, -steer * 0.08, dt * 10);
+        driverLeftArm.rotation.z = THREE.MathUtils.lerp(driverLeftArm.rotation.z, steer * 0.18, dt * 12);
+        driverRightArm.rotation.z = THREE.MathUtils.lerp(driverRightArm.rotation.z, steer * 0.18, dt * 12);
         driverRightLeg.rotation.z = THREE.MathUtils.lerp(driverRightLeg.rotation.z, 0, dt * 12);
         attackSwoop.visible = false;
       }
 
-      nitroFlameL.visible = sim.boosting;
-      nitroFlameR.visible = sim.boosting;
+      if (nitroFlameL && nitroFlameR) {
+        nitroFlameL.visible = sim.boosting;
+        nitroFlameR.visible = sim.boosting;
+      }
       fumeCD -= dt;
       if (sim.boosting && fumeCD <= 0) {
         fumeCD = 0.032;
@@ -2201,10 +2680,45 @@ function Scene3D({
             sim.comboTimer = 4.5;
             callbacksRef.current.onCallout('NAWABI DRIFT!', `NEAR MISS +100 • x${sim.combo}`, 'cyan');
           }
-          if (ds > 20) rv.nearMissed = false;
+          if (!rv.overtaken && ds < -2.5 && ds > -14) {
+            rv.overtaken = true;
+            sim.overtakes += 1;
+            if (cur.mode === 'race') sim.score += 60 * sim.combo;
+          }
+          if (ds > 20) {
+            rv.nearMissed = false;
+            rv.overtaken = false;
+          }
         }
         rv.mesh.visible = ds > -40 && ds < 340;
         rv.mesh.position.set(getRoadX(rv.s) - baseX + rv.lat, getRoadY(rv.s) - baseY, -ds);
+      });
+
+      localTraffic.forEach((tf) => {
+        tf.s = (tf.s + tf.speed * dt) % TOTAL_LEN;
+        const ds = wrapDelta(tf.s - sim.worldDist, TOTAL_LEN);
+        tf.mesh.rotation.y = THREE.MathUtils.lerp(tf.mesh.rotation.y, -getRoadYaw(tf.s), dt * 6);
+        tf.weaveTimer -= dt;
+        if (tf.weaveTimer <= 0) {
+          tf.weaveTimer = 4.5 + Math.random() * 5;
+          tf.targetLat = LANE_X[Math.floor(Math.random() * 3)];
+        }
+        tf.lat = THREE.MathUtils.lerp(tf.lat, tf.targetLat, dt * 1.8);
+        if (Math.abs(ds) < 2.6 && Math.abs(tf.lat - sim.autoLat) < 1.7 && sim.autoY < 1.9 && sim.bumpCooldown <= 0) {
+          sim.bumpCooldown = 0.9;
+          sim.shakeTimer = 0.25;
+          sim.combo = 1;
+          sim.speed = Math.max(16, sim.speed * 0.65);
+          soundEngine.playBump();
+          callbacksRef.current.onCallout('ARRE CHACHA!', 'WATCH THE RICKSHAW!', 'pink');
+        } else if (!tf.nearMissed && ds < -0.5 && ds > -5.0 && Math.abs(tf.lat - sim.autoLat) >= 1.7 && Math.abs(tf.lat - sim.autoLat) < 3.9 && sim.speed > 34) {
+          tf.nearMissed = true;
+          sim.score += 50 * sim.combo;
+          callbacksRef.current.onCallout('CUT MAAR KE!', 'TRAFFIC DODGE +50', 'cyan');
+        }
+        if (ds > 20) tf.nearMissed = false;
+        tf.mesh.visible = ds > -35 && ds < 340;
+        tf.mesh.position.set(getRoadX(tf.s) - baseX + tf.lat, getRoadY(tf.s) - baseY, -ds);
       });
 
       obstacles.forEach((ob) => {
@@ -2282,10 +2796,10 @@ function Scene3D({
         sr.life -= dt;
         const prog = 1 - Math.max(0, sr.life / sr.maxLife);
         sr.mesh.scale.setScalar(1 + prog * sr.maxScale);
-        sr.mesh.material.opacity = (1 - prog) * 0.85;
+        (sr.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - prog) * 0.85;
         if (sr.life <= 0) {
           scene.remove(sr.mesh);
-          sr.mesh.material.dispose();
+          (sr.mesh.material as THREE.Material).dispose();
           shockRings.splice(i, 1);
         }
       }
@@ -2299,25 +2813,24 @@ function Scene3D({
         if (p.isSpark) p.vy -= 14 * dt;
         const r = Math.max(0, p.life / p.maxLife);
         p.mesh.scale.setScalar(p.isSpark ? r : 2.2 - r * 1.2);
-        p.mesh.material.opacity = r * 0.85;
+        (p.mesh.material as THREE.MeshBasicMaterial).opacity = r * 0.85;
         if (p.life <= 0) {
           scene.remove(p.mesh);
-          p.mesh.material.dispose();
+          (p.mesh.material as THREE.Material).dispose();
           particles.splice(i, 1);
         }
       }
 
-      // 4-Mode Scenic Camera Rig (Chase / Scenic Side-Quarter / Low Hero / Cockpit)
-      if (cur.mode === 'yatra' && cur.cameraMode !== 'scenic') {
+      // 5-Mode Scenic Camera Rig (Scenic Side / Chase / Low Hero / Handlebar / 360° Orbit)
+      if (cur.cameraMode === 'orbit') {
         if (!sim.isDragging) sim.orbitYaw += dt * 0.16;
         camDesired.set(
-          sim.autoLat + Math.sin(sim.orbitYaw) * Math.cos(sim.orbitPitch) * 14.5,
-          Math.max(2.2, 2.8 + Math.sin(sim.orbitPitch) * 14.5),
-          Math.cos(sim.orbitYaw) * Math.cos(sim.orbitPitch) * 14.5
+          sim.autoLat + Math.sin(sim.orbitYaw) * Math.cos(sim.orbitPitch) * sim.orbitDist,
+          Math.max(2.0, 2.6 + Math.sin(sim.orbitPitch) * sim.orbitDist),
+          Math.cos(sim.orbitYaw) * Math.cos(sim.orbitPitch) * sim.orbitDist
         );
-        camLook.set(sim.autoLat, 2.6 + sim.autoY * 0.4, -6);
+        camLook.set(sim.autoLat, 2.4 + sim.autoY * 0.4, -3);
       } else if (cur.cameraMode === 'scenic') {
-        // Panoramic 3/4 Side-Angle Scenic View showcasing Lucknow Landmarks & Riverfront!
         camDesired.set(sim.autoLat + 11.5, 6.4 + sim.autoY * 0.4, 9.8);
         camLook.set(sim.autoLat - 2.5 + (getRoadX(sim.worldDist + 35) - baseX) * 0.35, 3.6 + sim.autoY * 0.4, -28);
       } else if (cur.cameraMode === 'cockpit') {
@@ -2327,7 +2840,6 @@ function Scene3D({
         camDesired.set(sim.autoLat * 0.85, 3.0 + sim.autoY * 0.5, 9.2);
         camLook.set(sim.autoLat * 0.5, 3.1 + sim.autoY * 0.5, -34);
       } else {
-        // Elevated Panoramic Chase View for wide road + side landmark visibility
         camDesired.set(sim.autoLat * 0.72, 6.4 + sim.autoY * 0.45, sim.boosting ? 11.8 : 13.6);
         camLook.set(sim.autoLat * 0.45 + (getRoadX(sim.worldDist + 28) - baseX) * 0.35, 3.2 + sim.autoY * 0.4, -30);
       }
@@ -2349,36 +2861,29 @@ function Scene3D({
 
       if (now - lastHudSync > 66) {
         lastHudSync = now;
-        callbacksRef.current.onTelemetry({
-          score: sim.score,
-          combo: sim.combo,
-          koCount: sim.koCount,
-          speedKmh: Math.round(sim.speed * 1.72),
-          nitro: Math.round(sim.nitro),
-          boosting: sim.boosting,
-          progress: (sim.worldDist / TOTAL_LEN) * 100,
-          rivalDots: rivals.map((r) => (r.s / TOTAL_LEN) * 100),
-          nearbyTarget
-        });
+        emitTelemetry(nearbyTarget);
       }
     };
 
     rafId = requestAnimationFrame(animate);
 
     return () => {
-      disposed = true;
       cancelAnimationFrame(rafId);
       canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('wheel', onWheel);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('resize', onResize);
       soundEngine.updateEngine(0, false, true);
+      disposeGroupResources(scene);
+      if (composer) composer.dispose();
       envRT.dispose();
       renderer.dispose();
     };
   }, [actionRef]);
 
-  return <canvas ref={canvasRef} className="fixed inset-0 w-screen h-screen block cursor-grab active:cursor-grabbing z-0" />;
+  return <canvas ref={canvasRef} className="fixed inset-0 w-screen h-screen block cursor-grab active:cursor-grabbing z-0 touch-none" />;
 }
 
 // ============================================================================
@@ -2388,10 +2893,12 @@ function HudOverlay({
   telemetry,
   activeZone,
   mode,
+  cruiseAssist,
   cameraMode,
   muted,
   callouts,
   onToggleMode,
+  onToggleCruise,
   onCycleCamera,
   onOpenGarage,
   onToggleStudio,
@@ -2464,6 +2971,11 @@ function HudOverlay({
             <Trophy className="w-3.5 h-3.5" />
             <span>{telemetry.koCount} KO</span>
           </div>
+          {mode === 'race' && (
+            <div className="comic-pill bg-slate-950/85 px-2 py-1 rounded-xl text-cyan-300 text-xs font-extrabold">
+              <span>{telemetry.overtakes || 0} PASS</span>
+            </div>
+          )}
         </div>
 
         {/* Speedometer & Nitro Gauge */}
@@ -2514,13 +3026,25 @@ function HudOverlay({
         >
           {mode === 'race' ? '🏁 RACE' : '🌅 YATRA'}
         </button>
+        {mode === 'yatra' && (
+          <button
+            onClick={onToggleCruise}
+            className={`comic-pill px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold flex items-center gap-1 ${
+              cruiseAssist ? 'bg-teal-500 text-slate-950' : 'bg-slate-900/90 text-slate-300'
+            }`}
+            title="Toggle Yatra Cruise Assist"
+          >
+            <Navigation className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{cruiseAssist ? 'CRUISE: ON' : 'CRUISE: OFF'}</span>
+          </button>
+        )}
         <button
           onClick={onCycleCamera}
           className="comic-pill bg-slate-900/90 hover:bg-slate-800 text-cyan-300 px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold flex items-center gap-1"
           title="Cycle Camera View (C)"
         >
           {cameraMode === 'scenic' ? <Eye className="w-3.5 h-3.5 text-amber-300" /> : <Camera className="w-3.5 h-3.5" />}
-          <span className="uppercase">{cameraMode === 'scenic' ? 'SIDE VIEW' : cameraMode}</span>
+          <span className="uppercase">{cameraMode === 'scenic' ? 'SIDE VIEW' : cameraMode === 'orbit' ? '360° ORBIT' : cameraMode}</span>
         </button>
         <button
           onClick={onOpenGarage}
@@ -2565,13 +3089,20 @@ function HudOverlay({
 // 6. ERGONOMIC UNIFIED CONSOLE (All Driving, Jump, Nitro & Combat Clustered!)
 // ============================================================================
 function ErgonomicConsole({ actionRef, nearbyTarget, cameraMode, onCycleCamera }) {
-  const bindHold = (key) => ({
-    onPointerDown: (e) => {
+  const bindHold = (key: 'left' | 'right' | 'boost') => ({
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
       e.preventDefault();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {}
       actionRef.current?.setKey(key, true);
     },
-    onPointerUp: () => actionRef.current?.setKey(key, false),
-    onPointerLeave: () => actionRef.current?.setKey(key, false),
+    onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {}
+      actionRef.current?.setKey(key, false);
+    },
     onPointerCancel: () => actionRef.current?.setKey(key, false)
   });
 
@@ -2859,6 +3390,19 @@ function GarageStudio({ open, autoId, driverId, slogan, onSelectAuto, onSelectDr
 
         {tab === 'slogans' && (
           <div className="grid gap-1.5">
+            <div className="bg-slate-900/90 border border-white/15 rounded-xl p-2 mb-1">
+              <label className="block text-[9px] font-bold uppercase tracking-wider text-amber-300 mb-1">
+                Custom Rear Bumper Slogan
+              </label>
+              <input
+                type="text"
+                maxLength={24}
+                value={slogan}
+                onChange={(e) => onSelectSlogan(e.target.value.toUpperCase())}
+                placeholder="TYPE YOUR SLOGAN..."
+                className="w-full bg-slate-950 border border-amber-400/50 rounded-lg px-2.5 py-1.5 text-xs font-bold text-amber-200 uppercase outline-none focus:border-amber-300"
+              />
+            </div>
             {GAME_DATA.SLOGANS.map((s) => (
               <button
                 key={s}
@@ -2986,14 +3530,15 @@ function StudioDrawer({
             ['scenic', '🌅 Scenic Side View'],
             ['chase', '🎥 Panoramic Chase'],
             ['low', '🔥 Low Hero'],
-            ['cockpit', '🛺 Handlebar']
+            ['cockpit', '🛺 Handlebar'],
+            ['orbit', '🌐 360° Free Orbit']
           ].map(([k, lbl]) => (
             <button
               key={k}
               onClick={() => onSetCamera(k)}
               className={`py-1.5 px-2 rounded-xl text-[10px] font-bold border ${
                 cameraMode === k ? 'bg-orange-500 border-amber-300' : 'bg-white/10 border-white/10'
-              }`}
+              } ${k === 'orbit' ? 'col-span-2' : ''}`}
             >
               {lbl}
             </button>
@@ -3026,7 +3571,8 @@ export default function App() {
   const [paused, setPaused] = useState(false);
   const [garageOpen, setGarageOpen] = useState(false);
   const [studioOpen, setStudioOpen] = useState(false);
-  const [mode, setMode] = useState('race');
+  const [mode, setMode] = useState<'race' | 'yatra'>('race');
+  const [cruiseAssist, setCruiseAssist] = useState(true);
   const [renderStyle, setRenderStyle] = useState('comic');
   const [timeOfDay, setTimeOfDay] = useState('golden');
   const [dprSetting, setDprSetting] = useState(1.5);
@@ -3037,7 +3583,7 @@ export default function App() {
   const [slogan, setSlogan] = useState('HORN OK PLEASE');
   const [muted, setMuted] = useState(false);
   const [activeZone, setActiveZone] = useState(0);
-  const [callouts, setCallouts] = useState([]);
+  const [callouts, setCallouts] = useState<Array<{ id: number; text: string; subtext: string; variant: string }>>([]);
   const [highScore, setHighScore] = useState(() => {
     try {
       return Number(localStorage.getItem('autowala_lucknow_best') || 0);
@@ -3049,35 +3595,56 @@ export default function App() {
     score: 0,
     combo: 1,
     koCount: 0,
+    overtakes: 0,
     speedKmh: 76,
     nitro: 100,
     boosting: false,
     progress: 0,
-    rivalDots: [],
-    nearbyTarget: null
+    rivalDots: [] as number[],
+    nearbyTarget: null as { name: string; side: string } | null
   });
 
+  const savedBestRef = useRef(highScore);
   useEffect(() => {
     if (telemetry.score > highScore) {
       setHighScore(telemetry.score);
-      try {
-        localStorage.setItem('autowala_lucknow_best', String(telemetry.score));
-      } catch {}
+      if (paused || telemetry.score - savedBestRef.current >= 100) {
+        savedBestRef.current = telemetry.score;
+        try {
+          localStorage.setItem('autowala_lucknow_best', String(telemetry.score));
+        } catch {}
+      }
     }
-  }, [telemetry.score, highScore]);
+  }, [telemetry.score, highScore, paused]);
 
-  const actionRef = useRef(null);
+  const actionRef = useRef<any>(null);
+  const calloutTimersRef = useRef<number[]>([]);
 
-  const pushCallout = useCallback((text, subtext = '', variant = 'gold') => {
+  useEffect(() => {
+    soundEngine.setPaused(paused);
+    if (paused || garageOpen) actionRef.current?.clearKeys();
+  }, [paused, garageOpen]);
+
+  useEffect(() => {
+    return () => {
+      calloutTimersRef.current.forEach((id) => window.clearTimeout(id));
+      calloutTimersRef.current = [];
+    };
+  }, []);
+
+  const pushCallout = useCallback((text: string, subtext = '', variant = 'gold') => {
     const id = Date.now() + Math.random();
     setCallouts((prev) => [...prev.slice(-2), { id, text, subtext, variant }]);
-    setTimeout(() => {
+    const tid = window.setTimeout(() => {
       setCallouts((prev) => prev.filter((c) => c.id !== id));
     }, 1850);
+    calloutTimersRef.current.push(tid);
   }, []);
 
   const cycleCamera = useCallback(() => {
-    setCameraMode((c) => (c === 'scenic' ? 'chase' : c === 'chase' ? 'low' : c === 'low' ? 'cockpit' : 'scenic'));
+    setCameraMode((c) =>
+      c === 'scenic' ? 'chase' : c === 'chase' ? 'low' : c === 'low' ? 'cockpit' : c === 'cockpit' ? 'orbit' : 'scenic'
+    );
   }, []);
 
   useEffect(() => {
@@ -3085,9 +3652,12 @@ export default function App() {
   }, [pushCallout]);
 
   useEffect(() => {
-    const onKeyDown = (e) => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
       const k = e.key.toLowerCase();
       if (k === 'p' || e.key === 'Escape') {
+        if (e.repeat) return;
         if (garageOpen) setGarageOpen(false);
         else setPaused((p) => !p);
         return;
@@ -3100,16 +3670,18 @@ export default function App() {
       if (e.key === 'Shift') actionRef.current?.setKey('boost', true);
       if (e.code === 'Space') {
         e.preventDefault();
-        actionRef.current?.jump();
+        if (!e.repeat) actionRef.current?.jump();
       }
-      if (k === 'q' || k === 'j') actionRef.current?.attack(-1);
-      if (k === 'e' || k === 'k') actionRef.current?.attack(1);
-      if (k === 'f') actionRef.current?.attack(0);
-      if (k === 'h') actionRef.current?.horn();
-      if (k === 'c' || k === 'v') cycleCamera();
+      if (!e.repeat) {
+        if (k === 'q' || k === 'j') actionRef.current?.attack(-1);
+        if (k === 'e' || k === 'k') actionRef.current?.attack(1);
+        if (k === 'f') actionRef.current?.attack(0);
+        if (k === 'h') actionRef.current?.horn();
+        if (k === 'c' || k === 'v') cycleCamera();
+      }
     };
 
-    const onKeyUp = (e) => {
+    const onKeyUp = (e: KeyboardEvent) => {
       const k = e.key.toLowerCase();
       if (k === 'a' || e.key === 'ArrowLeft') actionRef.current?.setKey('left', false);
       if (k === 'd' || e.key === 'ArrowRight') actionRef.current?.setKey('right', false);
@@ -3126,6 +3698,20 @@ export default function App() {
     };
   }, [paused, garageOpen, cycleCamera]);
 
+  const handleToggleMode = useCallback(() => {
+    setMode((m) => {
+      const next = m === 'race' ? 'yatra' : 'race';
+      if (next === 'yatra') {
+        setCameraMode('orbit');
+        pushCallout('YATRA MODE!', '360° ORBIT & SCENIC CRUISE', 'cyan');
+      } else {
+        setCameraMode((c) => (c === 'orbit' ? 'scenic' : c));
+        pushCallout('RACE MODE!', 'FULL THROTTLE LUCKNOW!', 'gold');
+      }
+      return next;
+    });
+  }, [pushCallout]);
+
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-slate-950 select-none">
       <style>{`
@@ -3137,7 +3723,8 @@ export default function App() {
         .comic-callout {
           border: 3px solid #11131a;
           box-shadow: 5px 5px 0px #11131a;
-          animation: popIn 0.28s cubic-bezier(0.18, 1.35, 0.45, 1) forwards;
+          animation: popIn 0.28s cubic-bezier(0.18, 1.35, 0.45, 1) forwards,
+                     fadeOut 0.35s ease-in 1.48s forwards;
         }
         .variant-gold { background: linear-gradient(135deg, #fff066, #ffb703); color: #11131a; }
         .variant-pink { background: linear-gradient(135deg, #ff5ea8, #ff2e7e); color: #ffffff; text-shadow: 2px 2px 0 #11131a; }
@@ -3147,12 +3734,17 @@ export default function App() {
           0% { opacity: 0; transform: scale(0.4) rotate(8deg); }
           100% { opacity: 1; transform: scale(1) rotate(-2deg); }
         }
+        @keyframes fadeOut {
+          0% { opacity: 1; transform: scale(1) rotate(-2deg); }
+          100% { opacity: 0; transform: scale(0.9) translateY(-6px); }
+        }
       `}</style>
 
       <Scene3D
         paused={paused}
         garageOpen={garageOpen}
         mode={mode}
+        cruiseAssist={cruiseAssist}
         renderStyle={renderStyle}
         timeOfDay={timeOfDay}
         dprSetting={dprSetting}
@@ -3163,9 +3755,9 @@ export default function App() {
         slogan={slogan}
         actionRef={actionRef}
         onTelemetry={setTelemetry}
-        onZoneChange={(z) => {
+        onZoneChange={(z: number, announce = true) => {
           setActiveZone(z);
-          pushCallout(GAME_DATA.LUCKNOW_ZONES[z].short.toUpperCase(), 'ENTERING AREA', 'cyan');
+          if (announce) pushCallout(GAME_DATA.LUCKNOW_ZONES[z].short.toUpperCase(), 'ENTERING AREA', 'cyan');
         }}
         onCallout={pushCallout}
       />
@@ -3175,10 +3767,12 @@ export default function App() {
           telemetry={telemetry}
           activeZone={activeZone}
           mode={mode}
+          cruiseAssist={cruiseAssist}
           cameraMode={cameraMode}
           muted={muted}
           callouts={callouts}
-          onToggleMode={() => setMode((m) => (m === 'race' ? 'yatra' : 'race'))}
+          onToggleMode={handleToggleMode}
+          onToggleCruise={() => setCruiseAssist((c) => !c)}
           onCycleCamera={cycleCamera}
           onOpenGarage={() => {
             setStudioOpen(false);
@@ -3233,7 +3827,7 @@ export default function App() {
           setGarageOpen(true);
         }}
         onSwitchMode={() => {
-          setMode((m) => (m === 'race' ? 'yatra' : 'race'));
+          handleToggleMode();
           setPaused(false);
         }}
         onRestart={() => {
